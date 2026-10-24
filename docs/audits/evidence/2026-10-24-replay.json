@@ -1,0 +1,22 @@
+{
+  "status": "warn",
+  "summary": "disk 60 % of 40,205 MB; db 21,852 MB; temp spills 49.0 GB/day (2.2 attributed); host transmit 63.5 GB/day (includes internal traffic; not billed egress); client egress 1.76 GB/day (rss-poll 0.33, observation-materializer 0.32, launch-track 0.31); top: rss_samples 11,049, video_text 2,204, videos 1,512; 16 alert(s)",
+  "alerts": [
+    "rss_samples is 11,049 MB, over its budget 8,000 MB (bounded-retention; 2026-09-29: budget sized to the plateau, not today. The 09-23 poller fix raised readings to ~2.1 M/day (~17 per video, every row a real view change) and the tiers only restarted after the 09-11→09-22 outage, so they fill until ~11-21; then tighten maxGrowthMbPerDay back toward 120. scripts/thin-readings.ts tiers (lib/readings/retention.ts): dense 4 d, hourly to 14 d, daily (last-of-day + first-of-video) to 60 d, then weekly — since 2026-09-26. Launch windows (~46 MB/day) stay hourly by design)",
+    "video_obs_cache is 1,385 MB, over its budget 650 MB (derived-cache; one row per video, rebuilt by the observation materializer)",
+    "view_snapshots is 1,191 MB, over its budget 1,000 MB (bounded-retention; scripts/thin-snapshots.ts nightly (archive-then-thin.sh), archive-first to R2: by video age, full to 30 d, weekly to 1 y, then 30-day; first+last always; newest 90 d untouched (lib/readings/snapshot-retention.ts). 2026-09-28: 372,188 rows thinned; indexes 701 → 504 MB)",
+    "view_samples is 1,110 MB, over its budget 800 MB (bounded-retention; scripts/thin-readings.ts api tiers, same terminal weekly tier as rss since 2026-09-26)",
+    "feed_events is 475 MB, over its budget 450 MB (append-forever; NOTHING (dedupe_key keeps it idempotent; rows leave only with their video))",
+    "description_versions is 340 MB, over its budget 260 MB (append-forever; NOTHING: one row per observed description change (scripts/rss-poll.ts))",
+    "touch_queue is 213 MB, over its budget 120 MB (append-forever; processed rows are the dedupe memory for (kind, ref); never deleted by design)",
+    "thumbnail_versions is 171 MB, over its budget 150 MB (entity; one row per video thumbnail version; 31 M updates on 212 K rows keep ~10 % free space)",
+    "score_dirty is 120 MB, over its budget 100 MB (queue; drained by scripts/score-videos.ts)",
+    "video_day30_truth is 16 MB and has no storage contract — declare its policy and budget in lib/ops/storage-contract.ts",
+    "websub_leases is 10 MB and has no storage contract — declare its policy and budget in lib/ops/storage-contract.ts",
+    "feed_events is growing 6 MB/day, over its declared 5 MB/day; reaches its 450 MB budget in already",
+    "description_versions is growing 6 MB/day, over its declared 3 MB/day; reaches its 260 MB budget in already",
+    "touch_queue is growing 6 MB/day, over its declared 2 MB/day; reaches its 120 MB budget in already",
+    "data volume expanded from 27,106 to 40,205 MB; lower utilization does not mean data growth stopped",
+    "WAL 69.6 GB/day (over 20; WAL is archived off-host and shows up as network transmit); top: with raw a  ( elect * from j onb_to_record et($1::j onb)\n   a  x(video_id text, at time ta 16.7 GB; in ert into view_ nap hot  (video_id,  nap hot_date, view_count, like_count, comment_count 13.1 GB; /* trace:ob ervation.cache-up ert-v2 */\n  in ert into video_ob _cache (video_id, built_at, 11.1 GB"
+  ]
+}

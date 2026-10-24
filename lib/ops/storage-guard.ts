@@ -27,8 +27,6 @@ export const TEMP_WARN_GB_PER_DAY = 20;
 
 /** WAL above this per day is worth attributing: it is shipped off-host (backups/PITR). */
 export const WAL_WARN_GB_PER_DAY = 20;
-/** 250 GB org quota / 31 days. The per-project share is the alarm's job; this is a backstop. */
-export const TRANSMIT_WARN_GB_PER_DAY = 8;
 const GB = 1024 ** 3;
 
 export interface DailyDeltas {
@@ -96,6 +94,19 @@ export function buildGuardReport(
   const current = new Map(last.relations.map((r) => [r.name, r.totalBytes / MB]));
   for (const v of evaluateGrowth(rates, undefined, current)) alerts.push(v.message);
 
+  // Expansion lowers utilization immediately; do not let that hide the event that prompted
+  // this check. Report only changes observed in the last week, not every historical resize.
+  const diskSnapshots = sorted.filter((s) => s.disk);
+  const resizeHorizon = new Date(last.at).getTime() - 7 * 86_400_000;
+  for (let i = 1; i < diskSnapshots.length; i++) {
+    const previous = diskSnapshots[i - 1], next = diskSnapshots[i];
+    if (new Date(next.at).getTime() < resizeHorizon) continue;
+    if (next.disk!.sizeBytes > previous.disk!.sizeBytes) {
+      alerts.push(`data volume expanded from ${fmt(previous.disk!.sizeBytes / MB)} to ${fmt(next.disk!.sizeBytes / MB)} MB; ` +
+                  'lower utilization does not mean data growth stopped');
+    }
+  }
+
   const disk = projectDisk(sorted, AUTOSCALE_TRIGGER, 7);
   let diskLine = 'disk metrics unavailable';
   if (!disk) {
@@ -114,6 +125,7 @@ export function buildGuardReport(
 
   const daily = perDay(sorted);
   let tempLine = '';
+  let transmitLine = '';
   if (daily) {
     const top = (k: 'tempBytes' | 'walBytes') => daily.families
       .filter((f) => f[k] > 0).sort((x, y) => y[k] - x[k]).slice(0, 3)
@@ -134,8 +146,10 @@ export function buildGuardReport(
       alerts.push(`WAL ${(daily.wal / GB).toFixed(1)} GB/day (over ${WAL_WARN_GB_PER_DAY}; WAL is archived off-host and shows up as network transmit)` +
                   (top('walBytes') ? `; top: ${top('walBytes')}` : ''));
     }
-    if (daily.transmit != null && daily.transmit / GB > TRANSMIT_WARN_GB_PER_DAY) {
-      alerts.push(`network transmit ${(daily.transmit / GB).toFixed(1)} GB/day (over ${TRANSMIT_WARN_GB_PER_DAY}, the org egress break-even)`);
+    if (daily.transmit != null) {
+      // Includes WAL/backups and database-to-pooler traffic. It cannot be compared with the
+      // billed client-egress allowance, nor can subtracting WAL establish the billed amount.
+      transmitLine = `; host transmit ${(daily.transmit / GB).toFixed(1)} GB/day (includes internal traffic; not billed egress)`;
     }
   }
 
@@ -151,7 +165,7 @@ export function buildGuardReport(
 
   const top = [...last.relations].sort((a, b) => b.totalBytes - a.totalBytes).slice(0, 3)
     .map((r) => `${r.name} ${fmt(r.totalBytes / MB)}`).join(', ');
-  const summary = `${diskLine}; db ${fmt(last.dbBytes / MB)} MB${tempLine}${egressLine}; top: ${top}; ${alerts.length} alert(s)`;
+  const summary = `${diskLine}; db ${fmt(last.dbBytes / MB)} MB${tempLine}${transmitLine}${egressLine}; top: ${top}; ${alerts.length} alert(s)`;
   return { status: alerts.length ? 'warn' : 'pass', summary, alerts };
 }
 

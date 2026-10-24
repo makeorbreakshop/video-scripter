@@ -1,0 +1,197 @@
+{
+  "capturedAt": "2026-10-24T15:59:39.659Z",
+  "budget": "read-only catalog and small archive ledger; <=100KB returned; one run",
+  "database": [
+    {
+      "bytes": 22914446127,
+      "pretty": "21 GB",
+      "version": "15.8"
+    }
+  ],
+  "rssIndexes": [
+    {
+      "indexrelname": "rss_samples_pkey",
+      "bytes": 3672571904,
+      "idx_scan": "260046530",
+      "definition": "CREATE UNIQUE INDEX rss_samples_pkey ON public.rss_samples USING btree (video_id, at)"
+    },
+    {
+      "indexrelname": "idx_rss_samples_at",
+      "bytes": 681598976,
+      "idx_scan": "623086",
+      "definition": "CREATE INDEX idx_rss_samples_at ON public.rss_samples USING btree (at DESC)"
+    }
+  ],
+  "archiveLedger": [
+    {
+      "source": "api",
+      "tier": "day-v2",
+      "days": "39",
+      "oldest": "2026-09-01",
+      "newest": "2026-10-09",
+      "archived_rows": "9764249",
+      "archive_bytes": "456801720",
+      "retained_rows_at_last_thin": "4108951",
+      "unverified": "0"
+    },
+    {
+      "source": "api",
+      "tier": "hour",
+      "days": "10",
+      "oldest": "2026-10-10",
+      "newest": "2026-10-19",
+      "archived_rows": "3068176",
+      "archive_bytes": "143549514",
+      "retained_rows_at_last_thin": "2640013",
+      "unverified": "0"
+    },
+    {
+      "source": "api",
+      "tier": "unthinned",
+      "days": "1",
+      "oldest": "2026-10-20",
+      "newest": "2026-10-20",
+      "archived_rows": "186295",
+      "archive_bytes": "8716460",
+      "retained_rows_at_last_thin": null,
+      "unverified": "0"
+    },
+    {
+      "source": "history",
+      "tier": "unthinned",
+      "days": "40",
+      "oldest": "2026-09-01",
+      "newest": "2026-10-10",
+      "archived_rows": "3648904",
+      "archive_bytes": "1288145800",
+      "retained_rows_at_last_thin": null,
+      "unverified": "0"
+    },
+    {
+      "source": "rss",
+      "tier": "day-v2",
+      "days": "27",
+      "oldest": "2026-09-03",
+      "newest": "2026-10-09",
+      "archived_rows": "43667535",
+      "archive_bytes": "3417806355",
+      "retained_rows_at_last_thin": "17177546",
+      "unverified": "0"
+    },
+    {
+      "source": "rss",
+      "tier": "hour",
+      "days": "10",
+      "oldest": "2026-10-10",
+      "newest": "2026-10-19",
+      "archived_rows": "16711015",
+      "archive_bytes": "1351645914",
+      "retained_rows_at_last_thin": "11444204",
+      "unverified": "0"
+    },
+    {
+      "source": "rss",
+      "tier": "unthinned",
+      "days": "12",
+      "oldest": "2026-09-01",
+      "newest": "2026-10-20",
+      "archived_rows": "884275",
+      "archive_bytes": "71528149",
+      "retained_rows_at_last_thin": null,
+      "unverified": "0"
+    },
+    {
+      "source": "snapshots",
+      "tier": "snap-v1",
+      "days": "56",
+      "oldest": "2025-06-30",
+      "newest": "2025-09-04",
+      "archived_rows": "1861675",
+      "archive_bytes": "213561873",
+      "retained_rows_at_last_thin": "1489487",
+      "unverified": "0"
+    }
+  ],
+  "activity": [
+    {
+      "backend_type": "logical replication launcher",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "pg_net 0.14.0 worker",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "client backend",
+      "state": "idle in transaction",
+      "count": "1"
+    },
+    {
+      "backend_type": "client backend",
+      "state": "active",
+      "count": "2"
+    },
+    {
+      "backend_type": "pg_cron launcher",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "client backend",
+      "state": "idle",
+      "count": "16"
+    },
+    {
+      "backend_type": "checkpointer",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "archiver",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "autovacuum launcher",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "walwriter",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "background writer",
+      "state": null,
+      "count": "1"
+    },
+    {
+      "backend_type": "TimescaleDB Background Worker Launcher",
+      "state": null,
+      "count": "1"
+    }
+  ],
+  "rssStats": [
+    {
+      "n_live_tup": "35529151",
+      "n_dead_tup": "0",
+      "n_tup_ins": "111500014",
+      "n_tup_del": "32095932",
+      "last_autovacuum": "2026-10-24T15:31:45.577Z",
+      "last_autoanalyze": "2026-10-23T21:53:27.046Z",
+      "autovacuum_count": "79",
+      "autoanalyze_count": "117"
+    }
+  ],
+  "dbStats": [
+    {
+      "stats_reset": null,
+      "temp_files": "1472737",
+      "temp_bytes": "13016587584298",
+      "deadlocks": "34"
+    }
+  ]
+}

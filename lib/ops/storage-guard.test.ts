@@ -117,7 +117,7 @@ describe('per-day deltas over a ~24 h window, attributed to query families (2026
     const all = r.alerts.join('\n');
     expect(all).toMatch(/temp-file spills 30\.0 GB\/day attributed.*launch enroll 25\.0 GB/);
     expect(all).toMatch(/WAL 50\.0 GB\/day.*cache upsert 40\.0 GB/);
-    expect(all).toMatch(/network transmit 60\.0 GB\/day/);
+    expect(r.summary).toMatch(/host transmit 60\.0 GB\/day \(includes internal traffic; not billed egress\)/);
   });
 
   it('skips a counter that went backwards (stats reset) instead of reporting a negative rate', () => {
@@ -153,5 +153,33 @@ describe('client egress in the daily report (lib/ops/egress-meter.ts ledger)', (
   it('is quiet under budget, and pages when the meter has gone silent', () => {
     expect(buildGuardReport(snaps, [], [], now, [e('score', 1, 0.2e9)]).alerts).toEqual([]);
     expect(buildGuardReport(snaps, [], [], now, []).alerts[0]).toMatch(/no meter records/);
+  });
+});
+
+describe('storage cost interpretation regression (October 24)', () => {
+  it('does not compare backup/network traffic to the billed egress allowance', () => {
+    const GB = 1024 ** 3;
+    const r = buildGuardReport([
+      { ...snap(25, 10_000, []), transmitBytes: 0, walBytes: 0 },
+      { ...snap(26, 10_010, []), transmitBytes: 63.5 * GB, walBytes: 69.6 * GB },
+    ], [], []);
+    expect(r.alerts.join(' ')).not.toMatch(/network transmit.*(?:break-even|org egress)/);
+    expect(r.alerts.join(' ')).toMatch(/WAL 69\.6 GB\/day/);
+    expect(r.summary).toMatch(/host transmit 63\.5 GB\/day \(includes internal traffic; not billed egress\)/);
+  });
+
+  it('calls out a recent expansion even though the larger volume is only 60 percent used', () => {
+    const before = snap(25, 23_000, []);
+    const after = { ...snap(26, 24_000, []), disk: { sizeBytes: 40_000 * MB, availBytes: 16_000 * MB } };
+    const r = buildGuardReport([after, before], [], [], new Date(after.at));
+    expect(r.alerts.join(' ')).toMatch(/data volume expanded from 27,106 to 40,000 MB/);
+    expect(r.alerts.join(' ')).toMatch(/does not mean data growth stopped/);
+  });
+
+  it('does not repeat old resize events beyond the seven-day reporting window', () => {
+    const before = snap(18, 23_000, []);
+    const expanded = { ...snap(19, 24_000, []), disk: { sizeBytes: 40_000 * MB, availBytes: 16_000 * MB } };
+    const latest = { ...expanded, at: snap(27, 0, []).at };
+    expect(buildGuardReport([before, expanded, latest], [], [], new Date(latest.at)).alerts.join(' ')).not.toMatch(/expanded/);
   });
 });
