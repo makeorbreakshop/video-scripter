@@ -1,0 +1,26 @@
+{
+  "before": {
+    "oid": "11467678",
+    "bytes": 682909696,
+    "indisvalid": true,
+    "indisready": true,
+    "definition": "CREATE INDEX idx_rss_samples_at ON public.rss_samples USING btree (at DESC)",
+    "heap_file": "11467671"
+  },
+  "after": {
+    "oid": "21252519",
+    "bytes": 269271040,
+    "indisvalid": true,
+    "indisready": true,
+    "definition": "CREATE INDEX idx_rss_samples_at ON public.rss_samples USING btree (at DESC)",
+    "heap_file": "11467671"
+  },
+  "elapsedSeconds": 166.276,
+  "freedBytes": 413638656,
+  "at": "2026-10-24T17:06:57.178Z",
+  "budget": {
+    "free": 17741885440,
+    "size": 42158473216,
+    "reserve": 1365819392
+  }
+}

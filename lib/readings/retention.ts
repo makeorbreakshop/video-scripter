@@ -261,9 +261,10 @@ export function sortForArchive<T extends Reading>(rows: readonly T[]): T[] {
 }
 
 // ---- checksum -------------------------------------------------------------------------
-// The only thing that authorises a delete. Deliberately narrow: (video_id, at, views) is what a
-// reader can observe, and it is computed identically from a Postgres result set and from a
-// parquet file read back out of R2.
+// Legacy ledger identity, retained for compatibility with existing thinning receipts.
+// New archive writes additionally compare every encoded field (archive.ts payloadChecksum).
+// An old three-column receipt does not prove full-field recovery and must not authorize
+// broader cold-history retirement by itself.
 
 /** The exact bytes hashed, one line per row, in sortForArchive order. */
 export function checksumLines(rows: readonly Reading[]): string {
