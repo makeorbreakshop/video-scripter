@@ -28,6 +28,7 @@ import { chunk } from '../lib/readings/thin-safety';
 import {
   r2Config, MISSING_CREDENTIALS, openReadingsDayWriter, writeHistoryDay,
   verifyReadingsDay, readReadingsDay,
+  readingPayloadChecksum,
 } from '../lib/readings/archive';
 
 const args = process.argv.slice(2);
@@ -163,7 +164,8 @@ async function archiveDay(source: ReadingSource, day: string) {
   // Read it back. This, not the write, is what authorises a later delete.
   const back = await readReadingsDay(cfg!, source, day);
   const backSum = back ? checksum(back) : '';
-  const ok = !!back && back.length === written.rows && backSum === written.checksum;
+  const ok = !!back && back.length === written.rows && backSum === written.checksum &&
+    !!written.payloadChecksum && readingPayloadChecksum(back, source) === written.payloadChecksum;
   await recordLedger(day, source, written.rows, written.bytes, written.checksum, written.key, ok);
   if (ok) {
     verified++;

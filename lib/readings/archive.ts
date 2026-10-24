@@ -21,7 +21,7 @@ import { snapshotChecksum, type ArchivedSnapshot } from './snapshot-retention';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import {
   checksum, checksumStream, ms, assertDay, readingsKey, readingsIndexKey, historyKey, buildRowIndex, sortForArchive,
   utcDay, dayRange, type Reading, type ReadingSource, type RowRangeIndex,
@@ -238,6 +238,9 @@ function decodeReading(r: Record<string, unknown>): Reading & { at: string } {
     likes: r.likes === null || r.likes === undefined ? null : Number(r.likes),
     source: (r.source as ReadingSource) ?? undefined,
     time_basis: (r.time_basis as string | undefined) ?? null,
+    model_eligible: (r.model_eligible as boolean | undefined) ?? null,
+    conflicted: (r.conflicted as boolean | undefined) ?? null,
+    received_at: r.received_at == null ? null : new Date(Number(r.received_at)).toISOString(),
   };
 }
 
@@ -249,11 +252,27 @@ export function encodeReading(r: Reading, source: ReadingSource): Record<string,
     likes: int(r.likes),
     source: r.source ?? source,
     time_basis: r.time_basis ?? null,
-    model_eligible: (r as { model_eligible?: boolean }).model_eligible ?? null,
-    conflicted: (r as { conflicted?: boolean }).conflicted ?? null,
-    received_at: (r as unknown as { received_at?: string | Date | null }).received_at == null
-      ? null : ms((r as unknown as { received_at: string | Date }).received_at),
+    model_eligible: r.model_eligible ?? null,
+    conflicted: r.conflicted ?? null,
+    received_at: r.received_at == null ? null : ms(r.received_at),
   };
+}
+
+/** Full recovery identity, independent of the legacy three-column ledger checksum. */
+export function readingPayloadDigest(source: ReadingSource) {
+  const hash = createHash('sha256');
+  return {
+    push(rows: readonly Reading[]) {
+      for (const row of rows) hash.update(JSON.stringify(encodeReading(row, source)) + '\n');
+    },
+    digest: () => hash.digest('hex'),
+  };
+}
+
+export function readingPayloadChecksum(rows: readonly Reading[], source: ReadingSource): string {
+  const digest = readingPayloadDigest(source);
+  digest.push(sortForArchive(rows));
+  return digest.digest();
 }
 
 export function encodeHistory(r: Record<string, unknown>): Record<string, unknown> {
@@ -289,6 +308,8 @@ export interface WrittenDay {
   rows: number;
   bytes: number;
   checksum: string;
+  /** Full-field integrity for newly written reading objects; legacy ledger checksum stays stable. */
+  payloadChecksum?: string;
 }
 
 /**
@@ -301,11 +322,13 @@ export async function writeReadingsDay(
   const sorted = sortForArchive(rows);
   const key = readingsKey(source, day);
   const buf = await writeParquet(await readingsSchema(), sorted.map((r) => encodeReading(r, source)));
+  const payloadChecksum = readingPayloadChecksum(sorted, source);
   await putObject(cfg, key, buf, 'application/vnd.apache.parquet');
   const index: RowRangeIndex = buildRowIndex(sorted);
   await putObject(cfg, readingsIndexKey(source, day),
-    Buffer.from(JSON.stringify({ day, source, rows: sorted.length, index }), 'utf8'), 'application/json');
-  return { day, source, key, rows: sorted.length, bytes: buf.length, checksum: checksum(sorted) };
+    Buffer.from(JSON.stringify({ day, source, rows: sorted.length, index, payloadVersion: 1, payloadChecksum }), 'utf8'), 'application/json');
+  return { day, source, key, rows: sorted.length, bytes: buf.length, checksum: checksum(sorted),
+    payloadChecksum };
 }
 
 /**
@@ -320,6 +343,7 @@ export async function openReadingsDayWriter(cfg: R2Config, source: ReadingSource
   const file = path.join(os.tmpdir(), `readings-${randomUUID()}.parquet`);
   const writer = await W.openFile(await readingsSchema(), file, { compression: 'SNAPPY' });
   const digest = checksumStream();
+  const payloadDigest = readingPayloadDigest(source);
   const index: RowRangeIndex = {};
   let offset = 0;
 
@@ -332,6 +356,7 @@ export async function openReadingsDayWriter(cfg: R2Config, source: ReadingSource
         offset++;
       }
       digest.push(rows);
+      payloadDigest.push(rows);
     },
     get rows() { return offset; },
     async finish(): Promise<WrittenDay> {
@@ -339,10 +364,12 @@ export async function openReadingsDayWriter(cfg: R2Config, source: ReadingSource
       const buf = await fs.readFile(file);
       await fs.rm(file, { force: true });
       const key = readingsKey(source, day);
+      const payloadChecksum = payloadDigest.digest();
       await putObject(cfg, key, buf, 'application/vnd.apache.parquet');
       await putObject(cfg, readingsIndexKey(source, day),
-        Buffer.from(JSON.stringify({ day, source, rows: offset, index }), 'utf8'), 'application/json');
-      return { day, source, key, rows: offset, bytes: buf.length, checksum: digest.digest() };
+        Buffer.from(JSON.stringify({ day, source, rows: offset, index, payloadVersion: 1, payloadChecksum }), 'utf8'), 'application/json');
+      return { day, source, key, rows: offset, bytes: buf.length, checksum: digest.digest(),
+        payloadChecksum };
     },
     async abort() {
       await writer.close().catch(() => {});
@@ -403,7 +430,8 @@ export async function verifyReadingsDay(
     return { ok: false, day, source, pgRows: pgRows.length, r2Rows: 0, pgChecksum, r2Checksum: '', reason: 'object missing in R2' };
   }
   const r2Checksum = checksum(back);
-  const ok = back.length === pgRows.length && r2Checksum === pgChecksum;
+  const ok = back.length === pgRows.length && r2Checksum === pgChecksum &&
+    readingPayloadChecksum(back, source) === readingPayloadChecksum(pgRows, source);
   return {
     ok, day, source, pgRows: pgRows.length, r2Rows: back.length, pgChecksum, r2Checksum,
     reason: ok ? undefined : back.length !== pgRows.length ? 'row count mismatch' : 'checksum mismatch',

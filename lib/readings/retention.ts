@@ -79,6 +79,9 @@ export interface Reading {
   likes?: number | string | null;
   source?: ReadingSource;
   time_basis?: string | null;
+  model_eligible?: boolean | null;
+  conflicted?: boolean | null;
+  received_at?: Date | string | null;
 }
 
 export const DAY_MS = 86_400_000;
