@@ -10,10 +10,10 @@ import { readSeriesFile } from '../lib/readings/series-store';
 import { r2Config } from '../lib/readings/archive';
 import { mapWithConcurrency } from '../lib/app/import-batch';
 import {
-  BOOTSTRAP_CLAIM_SQL, BOOTSTRAP_LATEST_WRITE_SQL, BOOTSTRAP_RAW_COUNT_SQL, BOOTSTRAP_RAW_ROWS_SQL,
+  BOOTSTRAP_CLAIM_SQL, BOOTSTRAP_LATEST_WRITE_SQL, BOOTSTRAP_CHANGE_COUNT_SQL, BOOTSTRAP_RAW_COUNT_SQL, BOOTSTRAP_RAW_ROWS_SQL,
   DEFAULT_BOOTSTRAP_R2_CONCURRENCY, MAX_BOOTSTRAP_BATCHES, MAX_BOOTSTRAP_RAW_ROWS,
   MAX_BOOTSTRAP_VIDEOS, bootstrapSource, observationStateFromRows, runSequentialBootstrapBatches,
-  validateBootstrapR2Concurrency, validateRawBootstrapBudget,
+  validateBootstrapR2Concurrency, fitRawBootstrapBudget,
   type BootstrapObservationRow,
 } from '../lib/scoring/observation-bootstrap';
 import {
@@ -75,7 +75,7 @@ async function runBatch(batch: number): Promise<BootstrapBatchStats> {
   try {
     await tracedClient.query('begin isolation level repeatable read');
     await setLocalApplicationName(tracedClient, supabaseApplicationName('observation-bootstrap'));
-    const claims: Array<{
+    let claims: Array<{
       videoId: string;
       generation: number;
       publishedAt: string;
@@ -90,28 +90,42 @@ async function runBatch(batch: number): Promise<BootstrapBatchStats> {
     const states = new Map<string, ObservationState>();
     const rawIds: string[] = [];
     const latestWrites = new Map<string, string | null>();
-    if (claims.length) {
-      const rows = (await tracedClient.query(BOOTSTRAP_LATEST_WRITE_SQL, [claims.map((claim: any) => claim.videoId)])).rows!;
-      for (const row of rows) {
-        latestWrites.set(row.video_id, row.latest_write_at ? new Date(row.latest_write_at).toISOString() : null);
-      }
-    }
     const r2Reads = await mapWithConcurrency(claims, r2Concurrency, async (claim) => ({
       claim,
       file: cfg ? await readSeriesFile(claim.videoId, cfg) : null,
     }));
+    // The latest-write proof is only needed to vouch for a series file that predates capture. A
+    // video with no file reads raw history whatever the answer, so do not pay to look it up.
+    const needProof = r2Reads.flatMap((result) => result.ok && result.value.file
+      && !(Date.parse(result.value.file.built_at) >= Date.parse(result.value.claim.captureStartedAt))
+      ? [result.value.claim.videoId] : []);
+    if (needProof.length) {
+      const rows = (await tracedClient.query(BOOTSTRAP_LATEST_WRITE_SQL, [needProof])).rows!;
+      for (const row of rows) {
+        latestWrites.set(row.video_id, row.latest_write_at ? new Date(row.latest_write_at).toISOString() : null);
+      }
+    }
     for (const result of r2Reads) {
       if (!result.ok) throw result.error;
       const { claim, file } = result.value;
       if (bootstrapSource(file, claim.captureStartedAt, latestWrites.get(claim.videoId) ?? null) === 'r2') {
-        states.set(claim.videoId, observationStateFromSeries(file!, 0));
+        states.set(claim.videoId, observationStateFromSeries(file!, 0, claim.publishedAt));
       } else rawIds.push(claim.videoId);
     }
 
     if (rawIds.length) {
-      const count = Number((await tracedClient.query(BOOTSTRAP_RAW_COUNT_SQL, [rawIds])).rows![0]?.n ?? 0);
-      validateRawBootstrapBudget({ videos: rawIds.length, rows: count }, { rawVideoBudget, rawRowBudget });
-      const rows = (await tracedClient.query(BOOTSTRAP_RAW_ROWS_SQL, [rawIds])).rows!;
+      const counts = (await tracedClient.query(BOOTSTRAP_RAW_COUNT_SQL, [rawIds])).rows!;
+      const fit = fitRawBootstrapBudget(
+        rawIds, new Map(counts.map((row: any) => [row.video_id as string, Number(row.n)])),
+        { rawVideoBudget, rawRowBudget },
+      );
+      if (fit.deferred.length) {
+        const deferred = new Set(fit.deferred);
+        claims = claims.filter((claim) => !deferred.has(claim.videoId));
+        rawIds.splice(0, rawIds.length, ...fit.take);
+        console.log(`observation bootstrap: ${fit.deferred.length} videos deferred by the raw row budget`);
+      }
+      const rows = rawIds.length ? (await tracedClient.query(BOOTSTRAP_RAW_ROWS_SQL, [rawIds])).rows! : [];
       const byVideo = new Map<string, BootstrapObservationRow[]>();
       for (const row of rows) {
         const group = byVideo.get(row.video_id) ?? [];
@@ -126,10 +140,28 @@ async function runBatch(batch: number): Promise<BootstrapBatchStats> {
       }
     }
 
-    const claimPayload = claims.map((claim: any) => ({
+    // A raw rebuild already contains every change up to claim.generation; only R2 states need
+    // deltas replayed, and only as many videos as fit the change limit (the rest stay queued).
+    const raw = new Set(rawIds);
+    let replay = claims.filter((claim) => !raw.has(claim.videoId));
+    if (replay.length) {
+      const counts = (await tracedClient.query(BOOTSTRAP_CHANGE_COUNT_SQL, [replay.map((claim) => claim.videoId)])).rows!;
+      const fit = fitRawBootstrapBudget(
+        replay.map((claim) => claim.videoId),
+        new Map(counts.map((row: any) => [row.video_id as string, Number(row.n)])),
+        { rawVideoBudget: replay.length, rawRowBudget: maxChanges },
+      );
+      if (fit.deferred.length) {
+        const deferred = new Set(fit.deferred);
+        claims = claims.filter((claim) => !deferred.has(claim.videoId));
+        replay = replay.filter((claim) => !deferred.has(claim.videoId));
+        console.log(`observation bootstrap: ${fit.deferred.length} R2 videos deferred by the change limit`);
+      }
+    }
+    const claimPayload = replay.map((claim) => ({
       video_id: claim.videoId, generation: claim.generation, last_change_id: 0,
     }));
-    const deltaRows = claims.length
+    const deltaRows = replay.length
       ? (await tracedClient.query(OBS_CHANGES_FOR_CLAIMS_SQL, [JSON.stringify(claimPayload), maxChanges + 1])).rows!
       : [];
     if (deltaRows.length > maxChanges) throw new Error(`bootstrap delta count exceeds ${maxChanges}`);

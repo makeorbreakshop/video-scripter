@@ -31,9 +31,11 @@ export const SCHEDULER_CONFIG: SchedulerConfig = {
         '--max-compressed-bytes', '25000000', '--max-seconds', '240'],
       every: { minutes: 5, offsetSeconds: 210 }, maxSeconds: 300 },
     { name: 'observation-bootstrap', script: 'scripts/bootstrap-observation-cache.ts', lane: 'heavy',
-      args: ['--max-videos', '500', '--max-changes', '5000', '--raw-video-budget', '500', '--raw-row-budget', '20000',
-        '--max-batches', '2', '--max-seconds', '120'],
-      every: { minutes: 5, offsetSeconds: 30 }, maxSeconds: 180 },
+      // --max-videos 75, not 500 (2026-11-29): counting and clearing 200+ videos' scattered rows
+      // takes over the 120 s statement timeout on this instance, so nothing ever committed.
+      args: ['--max-videos', '75', '--max-changes', '5000', '--raw-video-budget', '500', '--raw-row-budget', '20000',
+        '--max-batches', '2', '--max-seconds', '150'],
+      every: { minutes: 5, offsetSeconds: 30 }, maxSeconds: 300 },
 
     { name: 'score', script: 'scripts/score-videos.ts', args: ['--limit', '300', '--max-seconds', '240'], lane: 'db',
       every: { minutes: 5, offsetSeconds: 240 }, maxSeconds: 300 },

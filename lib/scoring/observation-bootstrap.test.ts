@@ -10,12 +10,13 @@ import {
   MAX_BOOTSTRAP_VIDEOS,
   MAX_BOOTSTRAP_R2_CONCURRENCY,
   bootstrapSource,
+  fitRawBootstrapBudget,
   observationStateFromRows,
   runSequentialBootstrapBatches,
   validateBootstrapR2Concurrency,
   validateRawBootstrapBudget,
 } from './observation-bootstrap';
-import { observationsFromState } from './observation-state';
+import { observationStateFromSeries, observationsFromState } from './observation-state';
 
 test('R2 is accepted after cutover or when a narrow latest-write proof shows it was current', () => {
   const old = buildSeriesFile({ videoId: 'v', publishedAt: '2026-09-01', builtAt: '2026-09-10T10:00:00Z' });
@@ -133,4 +134,18 @@ test('a raw bootstrap preserves source flags and produces the canonical observat
   expect(state.lastChangeId).toBe(7);
   expect(state.points).toHaveLength(3);
   expect(observationsFromState(state).map((point) => point.views)).toEqual([90]);
+});
+
+test('a series file without published_at bootstraps from the video row instead of aborting the batch', () => {
+  const file = { ...buildSeriesFile({ videoId: 'v', publishedAt: '2026-09-01', builtAt: '2026-09-10T10:00:00Z' }), published_at: null };
+  expect(() => observationStateFromSeries(file, 0)).toThrow('no published_at');
+  const state = observationStateFromSeries(file, 0, '2026-09-01T00:00:00.000Z');
+  expect(state.videoId).toBe('v');
+});
+
+test('a batch over the raw row budget is trimmed, not failed', () => {
+  const rows = new Map([['a', 6], ['b', 7], ['c', 4]]);
+  expect(fitRawBootstrapBudget(['a', 'b', 'c'], rows, { rawVideoBudget: 3, rawRowBudget: 10 }))
+    .toEqual({ take: ['a', 'c'], deferred: ['b'], rows: 10 });
+  expect(() => fitRawBootstrapBudget(['a'], rows, {})).toThrow('raw-video-budget');
 });

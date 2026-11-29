@@ -155,8 +155,15 @@ export function decodeObservationState(buf: Buffer | Uint8Array): ObservationSta
 }
 
 /** Seed the v2 projection from the R2 series serving object without touching Supabase history. */
-export function observationStateFromSeries(file: VideoSeriesFile, lastChangeId = 0): ObservationState {
-  if (!file.published_at) throw new Error(`series ${file.video_id} has no published_at`);
+export function observationStateFromSeries(
+  file: VideoSeriesFile,
+  lastChangeId = 0,
+  // videos.published_at. Some R2 series files carry none; without this one such file aborts the
+  // whole bootstrap batch, which is then claimed again forever (2026-10/11: weeks of failed runs).
+  fallbackPublishedAt?: string,
+): ObservationState {
+  const publishedAt = file.published_at || fallbackPublishedAt;
+  if (!publishedAt) throw new Error(`series ${file.video_id} has no published_at`);
   const changes: ObservationChange[] = [];
   let id = 0;
   for (const row of file.snapshots) changes.push({
@@ -172,6 +179,6 @@ export function observationStateFromSeries(file: VideoSeriesFile, lastChangeId =
     at: row.at, views: row.views, timeBasis: row.timeBasis, receivedAt: row.receivedAt,
     modelEligible: row.eligible, conflicted: row.conflicted,
   });
-  const seeded = applyObservationChanges(emptyObservationState(file.video_id, file.published_at), changes);
+  const seeded = applyObservationChanges(emptyObservationState(file.video_id, publishedAt), changes);
   return { ...seeded, lastChangeId };
 }

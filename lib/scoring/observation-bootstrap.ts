@@ -65,6 +65,29 @@ export function validateRawBootstrapBudget(
   }
 }
 
+/**
+ * The raw videos this batch can afford, in claim order. The rest stay queued for the next run.
+ * Failing the whole batch instead (the old behaviour) re-claims the same videos forever.
+ */
+export function fitRawBootstrapBudget(
+  ids: readonly string[],
+  rowsById: ReadonlyMap<string, number>,
+  budget: { rawVideoBudget?: number; rawRowBudget?: number },
+): { take: string[]; deferred: string[]; rows: number } {
+  validateRawBootstrapBudget({ videos: 0, rows: 0 }, budget);
+  const take: string[] = [];
+  const deferred: string[] = [];
+  let rows = 0;
+  for (const id of ids) {
+    const n = rowsById.get(id) ?? 0;
+    if (take.length < budget.rawVideoBudget! && rows + n <= budget.rawRowBudget!) {
+      take.push(id);
+      rows += n;
+    } else deferred.push(id);
+  }
+  return { take, deferred, rows };
+}
+
 export interface BootstrapObservationRow {
   source: ObservationSource;
   at: string | Date;
@@ -147,13 +170,21 @@ export const BOOTSTRAP_LATEST_WRITE_SQL = `
     cross join observation_materialization_meta m
    where m.singleton`;
 
+export const BOOTSTRAP_CHANGE_COUNT_SQL = `
+  /* trace:bootstrap.change-count */
+  select video_id, count(*)::text as n from observation_change_log
+   where video_id=any($1::text[]) group by video_id`;
+
+// Rows per video, so a batch can be trimmed to the row budget before any history is read.
 export const BOOTSTRAP_RAW_COUNT_SQL = `
   /* trace:bootstrap.raw-count */
-  select (
-    (select count(*) from view_snapshots where video_id=any($1::text[])) +
-    (select count(*) from view_samples where video_id=any($1::text[])) +
-    (select count(*) from rss_samples where video_id=any($1::text[]))
-  )::text as n`;
+  select video_id, count(*)::text as n from (
+    select video_id from view_snapshots where video_id=any($1::text[])
+    union all
+    select video_id from view_samples where video_id=any($1::text[])
+    union all
+    select video_id from rss_samples where video_id=any($1::text[])
+  ) x group by video_id`;
 
 export const BOOTSTRAP_RAW_ROWS_SQL = `
   /* trace:bootstrap.raw-read */

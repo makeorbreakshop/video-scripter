@@ -118,12 +118,15 @@ export function ensureObservationMaterializationSql(ids: readonly string[]): { t
   return {
     text: `/* trace:observation.queue-ensure */
     with requested as (select unnest($1::text[]) as video_id), state as (
-      select r.video_id, coalesce(max(l.change_id), c.last_change_id, 0) as generation,
+      -- One index probe per video for its newest change; max() over a join read every change row.
+      select r.video_id, coalesce(l.change_id, c.last_change_id, 0) as generation,
              coalesce(c.format = 2, false) as has_v2
         from requested r
-        left join observation_change_log l on l.video_id=r.video_id
+        left join lateral (
+          select o.change_id from observation_change_log o
+           where o.video_id=r.video_id order by o.video_id desc, o.change_id desc limit 1
+        ) l on true
         left join video_obs_cache c on c.video_id=r.video_id
-       group by r.video_id, c.last_change_id, c.format
     )
     insert into obs_cache_dirty(video_id,generation,requires_bootstrap,marked_at,not_before,requested_at)
     select video_id,generation,not has_v2,now(),now(),now() from state
