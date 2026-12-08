@@ -395,12 +395,12 @@ describe('spreading the active set across its three five-minute ticks', () => {
 });
 
 // ---------------------------------------------------------------- WebSub demotion (2026-09-06)
-import { intervalSecFor as intervalSecFor2, RSS_POLICY as POLICY2, DUE_CHANNELS_SQL as DUE, rssSamplesEnabled, LEASED_INTERVAL_SQL, perRunCapSplit } from './poll-policy';
+import { intervalSecFor as intervalSecFor2, RSS_POLICY as POLICY2, DUE_CHANNELS_SQL as DUE, rssSamplesEnabled } from './poll-policy';
 
 describe('poll cadence is set by the WebSub lease, not by the channel alone', () => {
-  it('polls a channel with a verified lease once a day (2026-12-08 decision: push is the signal)', () => {
-    expect(intervalSecFor2('active', true)).toBe(24 * 3600);
-    expect(intervalSecFor2('woken', true)).toBe(24 * 3600);
+  it('keeps the 15-minute cadence even with a verified lease (2026-09-06: feed readings are the fast analytics source)', () => {
+    expect(intervalSecFor2('active', true)).toBe(15 * 60);
+    expect(intervalSecFor2('woken', true)).toBe(15 * 60);
   });
 
   it('keeps the 15-minute cadence when the lease is missing or unverified, so coverage never drops', () => {
@@ -417,19 +417,9 @@ describe('poll cadence is set by the WebSub lease, not by the channel alone', ()
     expect(intervalSecFor2('active')).toBe(POLICY2.activeIntervalSec);
   });
 
-  it('the due-channel SQL applies the spread daily cadence to leased channels only', () => {
-    expect(DUE).toMatch(/last_verified_at is not null/);
-    expect(DUE).toMatch(/lease_expires_at > now\(\)/);
-    expect(DUE).toContain(`when l.channel_id is not null then ${LEASED_INTERVAL_SQL}`);
-    expect(LEASED_INTERVAL_SQL).toContain('hashtext(c.channel_id)');
+  it('the due-channel SQL does not slow a channel down for having a lease', () => {
+    expect(DUE).not.toMatch(/leasedIntervalSec|86400\b.*l\.channel_id/);
     expect(DUE).toMatch(new RegExp(`else ${POLICY2.activeIntervalSec} end`));
-  });
-
-  it('sizes the tick for the split population', () => {
-    // all 8,189 leased: ~57 a tick (2x the 28/tick a day needs), not 2,730
-    expect(perRunCapSplit(0, 8189)).toBe(57);
-    expect(perRunCapSplit(600, 8189)).toBe(200 + 57);
-    expect(perRunCapSplit(0, 0)).toBe(1);
   });
 });
 

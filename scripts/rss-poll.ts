@@ -48,8 +48,6 @@ import {
   parseRssEntries,
   backoffAfter,
   perRunCap,
-  perRunCapSplit,
-  LEASE_COUNTS_SQL,
   isUpdatedSince,
   hasFeedBodyChanged,
   isNewUpload,
@@ -260,8 +258,7 @@ if (dry) {
     console.log(`${s.padEnd(10)}${String(r?.total ?? 0).padStart(6)}${String(r?.due ?? 0).padStart(13)}`);
   }
   const total = rows.reduce((a: number, r: any) => a + r.total, 0);
-  const leasedTotal = rows.reduce((a: number, r: any) => a + (r.leased ?? 0), 0);
-  console.log(`(leased ${leasedTotal}; per-run cap ${maxChannels ?? perRunCapSplit(total - leasedTotal, leasedTotal)}, concurrency ${RSS_POLICY.concurrency}, tick ${RSS_POLICY.runIntervalSec}s)`);
+  console.log(`(per-run cap ${maxChannels ?? perRunCap(total)}, concurrency ${RSS_POLICY.concurrency}, tick ${RSS_POLICY.runIntervalSec}s)`);
   await pool.end();
   job.finish();
   process.exit(0);
@@ -289,10 +286,12 @@ if (plan.action === 'skip') {
 const probing = plan.action === 'probe';
 const concurrency = probing ? BREAKER_POLICY.probeConcurrency : RSS_POLICY.concurrency;
 
-// Leased channels are on the daily cadence (2026-12-08), so the cap follows the split.
-const { rows: totals } = await pool.query(LEASE_COUNTS_SQL, [subset]);
-totals[0].n = totals[0].total;
-const fullCap = maxChannels ?? perRunCapSplit(totals[0].total - totals[0].leased, totals[0].leased);
+const { rows: totals } = await pool.query(
+  `select count(*)::int as n from channel_rss_state c
+    where (not $1::boolean or exists (select 1 from watch_subset w where w.channel_id = c.channel_id))`,
+  [subset]
+);
+const fullCap = maxChannels ?? perRunCap(totals[0].n);
 const cap = probing ? BREAKER_POLICY.probeChannels
   : plan.action === 'poll' && plan.capShare < 1 ? Math.max(1, Math.ceil(fullCap * plan.capShare)) : fullCap;
 const { rows: due } = await pool.query(DUE_CHANNELS_SQL, [subset, cap]);
