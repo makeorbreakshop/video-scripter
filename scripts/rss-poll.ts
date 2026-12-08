@@ -64,6 +64,11 @@ import {
   type RssState,
   type RssEntry,
 } from '../lib/rss/poll-policy';
+import {
+  BREAKER_POLICY, parseBreakerState, tickPlan, shouldTrip, isBlockStatus, retryAfterMs,
+  trip, afterProbe, afterPoll, type BreakerState,
+} from '../lib/rss/circuit-breaker';
+import { raiseOpsAlert, clearOpsAlert } from '../lib/ops/ops-alert';
 
 const args = process.argv.slice(2);
 const dry = args.includes('--dry');
@@ -261,14 +266,37 @@ if (dry) {
 
 await replayPending();
 
+// ---------------------------------------------------------------- feed-wide circuit breaker
+// lib/rss/circuit-breaker.ts. A block (Google's 403 "Sorry..." page, or 429) is the whole IP's,
+// not one channel's: stop sending until it lifts, then probe before resuming.
+const BREAKER_FILE = path.join(process.cwd(), 'logs', 'rss-poll-breaker.json');
+const breakerBefore: BreakerState = parseBreakerState(fs.existsSync(BREAKER_FILE) ? fs.readFileSync(BREAKER_FILE, 'utf8') : null);
+function saveBreaker(state: BreakerState): void {
+  fs.mkdirSync(path.dirname(BREAKER_FILE), { recursive: true });
+  fs.writeFileSync(`${BREAKER_FILE}.tmp`, JSON.stringify(state, null, 2));
+  fs.renameSync(`${BREAKER_FILE}.tmp`, BREAKER_FILE);
+}
+const plan = tickPlan(breakerBefore, now);
+if (plan.action === 'skip') {
+  log(`circuit open until ${plan.until.toISOString()} (trip ${breakerBefore.trips}: ${breakerBefore.lastReason}); no feed requests this tick`);
+  await pool.end();
+  job.finish();
+  process.exit(0);
+}
+const probing = plan.action === 'probe';
+const concurrency = probing ? BREAKER_POLICY.probeConcurrency : RSS_POLICY.concurrency;
+
 const { rows: totals } = await pool.query(
   `select count(*)::int as n from channel_rss_state c
     where (not $1::boolean or exists (select 1 from watch_subset w where w.channel_id = c.channel_id))`,
   [subset]
 );
-const cap = maxChannels ?? perRunCap(totals[0].n);
+const fullCap = maxChannels ?? perRunCap(totals[0].n);
+const cap = probing ? BREAKER_POLICY.probeChannels
+  : plan.action === 'poll' && plan.capShare < 1 ? Math.max(1, Math.ceil(fullCap * plan.capShare)) : fullCap;
 const { rows: due } = await pool.query(DUE_CHANNELS_SQL, [subset, cap]);
-log(`polling ${due.length} of ${totals[0].n} channels (cap ${cap})`);
+log(`polling ${due.length} of ${totals[0].n} channels (cap ${cap}${probing ? ', circuit half-open: probe'
+  : cap < fullCap ? `, ramping back after a block (${breakerBefore.rampTicksLeft} ticks left)` : ''}; concurrency ${concurrency})`);
 
 type DueChannel = {
   channel_id: string; rss_state: RssState; rss_etag: string | null;
@@ -285,9 +313,16 @@ const fetched: Fetched[] = [];
 const receipts: unknown[] = [];
 const archiveName = `${now.getTime()}.jsonl.gz`;
 
-for (const group of chunk(due as DueChannel[], RSS_POLICY.concurrency)) {
-  if (job.signal.aborted) break;
-  await Promise.all(group.map(async (c) => {
+/** Upper bound of the random delay before each feed request. */
+const RSS_JITTER_MS = 150;
+// Worker pool, not lock-step groups: a slow feed no longer holds up its whole group, so the
+// lower concurrency (2026-12-08: 20 -> 10) keeps the same tick time. Each request starts after
+// a small random delay so the poller never sends a synchronized burst.
+let tripped = false, blocked = 0, answered = 0, okCount = 0;
+let retryAfter: number | null = null;
+const blockedChannels: string[] = [];
+const queue = [...(due as DueChannel[])];
+const fetchOne = async (c: DueChannel) => {
     let status = 0;
     let recorded = false;
     let responseHeaders: Record<string, string> = {};
@@ -325,19 +360,62 @@ for (const group of chunk(due as DueChannel[], RSS_POLICY.concurrency)) {
       errors++;
       if (!recorded) receipts.push({ channelId: c.channel_id, fetchedAt: new Date().toISOString(),
         status: status || null, headers: responseHeaders, body: null, error: err instanceof Error ? err.message : String(err) });
+      if (isBlockStatus(status)) {
+        blocked++;
+        retryAfter = Math.max(retryAfter ?? 0, retryAfterMs(responseHeaders['retry-after'], new Date()) ?? 0) || retryAfter;
+        // A block is not this channel's fault: leave its state alone so it stays due and is read
+        // as soon as the breaker closes, instead of being pushed a cycle back.
+        blockedChannels.push(c.channel_id);
+        console.error(`${c.channel_id}: ${err instanceof Error ? err.message : 'fetch error'}`);
+        return;
+      }
       const b = backoffAfter(status || 599, c.rss_state, c.rss_interval_sec, now);
       buf.channels.push({ channel_id: c.channel_id, status: status || null, body_sha: null, etag: c.rss_etag,
                           interval_sec: b.intervalSec, backoff_until: b.backoffUntil ? b.backoffUntil.toISOString() : null,
                           clear_woken: false });
       console.error(`${c.channel_id}: ${err instanceof Error ? err.message : 'fetch error'}`);
     }
-  }));
-}
+};
+await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+  for (;;) {
+    if (job.signal.aborted || tripped) return;
+    const c = queue.shift();
+    if (!c) return;
+    await new Promise((r) => setTimeout(r, Math.floor(Math.random() * RSS_JITTER_MS)));
+    const before = errors;
+    await fetchOne(c);
+    answered++;
+    if (errors === before) okCount++;
+    if (!probing && !tripped && shouldTrip({ total: answered, blocked })) {
+      tripped = true;
+      log(`circuit TRIPPED: ${blocked} of the first ${answered} feeds blocked (403/429); abandoning ${queue.length} unfetched channels, they stay due`);
+    }
+  }
+}));
 // Archive raw HTTP receipts before any database writes. Observation dedupe never deletes
 // evidence; archive expiration is explicit and independent of chart history retention.
 const archive = await archiveResponses(process.env.RSS_ARCHIVE_DIR || path.join(process.cwd(), 'logs/rss-responses'), now.getTime(), receipts);
 log(`raw archive: ${archive.name}, ${archive.bytes} bytes; ${archive.expired.length} expired segments; ${archive.totalBytes} bytes retained${archive.overBudget ? '; WARNING newest segment exceeds archive budget' : ''}`);
 const fetchSecs = secs(t0);
+// Breaker transition for this tick.
+let breakerAfter: BreakerState;
+if (probing) breakerAfter = afterProbe(breakerBefore, new Date(), { total: answered, ok: okCount, blocked }, retryAfter);
+else if (tripped || (answered >= 5 && blocked === answered)) breakerAfter = trip(breakerBefore, new Date(), `${blocked}/${answered} feeds blocked (403/429)`, retryAfter);
+else breakerAfter = afterPoll(breakerBefore);
+saveBreaker(breakerAfter);
+if (breakerAfter.mode === 'open') {
+  log(`circuit OPEN until ${breakerAfter.openUntil} (trip ${breakerAfter.trips}${retryAfter ? `, Retry-After ${Math.round(retryAfter / 1000)}s` : ''})`);
+  raiseOpsAlert({
+    key: 'rss-poll-blocked', title: 'ChannelSmith RSS feeds are blocked',
+    message: `YouTube is refusing feed requests (${breakerAfter.lastReason}) since ${breakerAfter.openedAt}. ` +
+      `The poller has stopped sending and will probe at ${breakerAfter.openUntil}. WebSub push still detects uploads; ` +
+      `feed view readings and title checks are paused.`,
+    jobId: 'studio-video-scripter-rss-poll', jobName: 'Video Scripter RSS poller', schedule: 'every 5 minutes',
+  });
+} else if (breakerBefore.mode !== 'closed') {
+  log(`circuit CLOSED: probe ${okCount}/${answered} ok; ramping back up over ${breakerAfter.rampTicksLeft} ticks`);
+  clearOpsAlert('rss-poll-blocked');
+}
 log(`fetch: ${fetchSecs}s — ${ok200} x 200 (${sameBody} identical body), ${notModified} x 304, ${errors} errors; ${fetched.length} feeds to diff`);
 
 // ---------------------------------------------------------------- phase 2: one snapshot read

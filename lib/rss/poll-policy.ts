@@ -29,8 +29,11 @@ export const RSS_POLICY = {
   /** Network shape. Raised from 10 to 20 for the 2026-09-03 full-corpus rollout: a full sweep
    * has to fit 4,546 active channels into the 15-minute cadence, i.e. ~1,935 per 5-minute tick.
    * Measured 2026-09-03 after the write path was batched: 400 channels / 57.5 s at concurrency
-   * 10 (0.144 s/channel), so 20 keeps a full tick around 2.5 min. */
-  concurrency: 20,
+   * 10 (0.144 s/channel), so 20 keeps a full tick around 2.5 min.
+   * Lowered to 10 on 2026-12-08 after an IP-wide 403 block; scripts/rss-poll.ts now runs a
+   * worker pool with per-request jitter, so 10 workers move ~2,000 feeds inside the fetch budget,
+   * and lib/rss/circuit-breaker.ts stops all requests while a block lasts. */
+  concurrency: 10,
   timeoutMs: 10_000,
   /** LaunchAgent tick. The poller itself enforces the per-channel interval. */
   runIntervalSec: 300,

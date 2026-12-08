@@ -135,7 +135,13 @@ export function dueFetchCap(apiIdCap: number): number {
   return Math.min(apiIdCap * DUE_OVERFETCH, 50_000);
 }
 
-export interface DueRow { video_id: string; priority_tier: number; published_at: Date | string }
+export interface DueRow {
+  video_id: string; priority_tier: number; published_at: Date | string;
+  /** view_tracking_priority.reason; carries the unavailable-miss marker (see unavailableBackoff). */
+  reason?: string | null;
+  /** Already on launch-track's track_schedule, which reads it on its own clock and bucket. */
+  in_schedule?: boolean;
+}
 
 // The RSS roll-in lived here until 2026-09-06. It turned a channel-feed view count into a due
 // video's daily snapshot at zero quota. Removed with the feed poller's demotion: YouTube's
@@ -153,7 +159,8 @@ export type DueSnapshotRow = Omit<SnapshotRow, 'next_track_date'> & DueSchedule;
  * $1 = id cap for this tick.
  */
 export const DUE_SELECT_SQL = `
-  select p.video_id, p.priority_tier, v.published_at
+  select p.video_id, p.priority_tier, v.published_at, p.reason,
+         exists (select 1 from track_schedule t where t.video_id = p.video_id) as in_schedule
     from view_tracking_priority p
     join videos v on v.id = p.video_id
    where p.next_track_at <= now()
@@ -196,4 +203,69 @@ export function buildDueRows(
     });
   }
   return out;
+}
+
+// ---------------------------------------------------------------- ids the API does not return
+//
+// MEASURED 2026-12-08: the oldest-due head of view_tracking_priority was ~4,200 ids per tick
+// that videos.list / batchGetStats return nothing for (deleted, private, or terminated
+// channels). Their next_track_at was only ever advanced by a successful read, so the drain
+// re-asked the same dead ids every 15 minutes: ~8K units/day for zero snapshots, while 949K
+// overdue rows behind them (live catalog videos among them) were never reached.
+//
+// Now every id in a paid call is moved: a reading reschedules it on its tier clock, a miss
+// pushes it out on this backoff. A video that comes back (made public again) is picked up at
+// its next retry and its marker cleared by the successful write.
+
+/** Retry delay after the n-th consecutive miss (1-based). Last value repeats. */
+export const UNAVAILABLE_BACKOFF_DAYS = [7, 30, 90, 365] as const;
+/** Ids already on track_schedule are launch-track's; this drain re-checks the handoff monthly. */
+export const SCHEDULE_HANDOFF_RECHECK_DAYS = 30;
+
+const MISS_MARKER = /^unavailable:(\d+);\s*/;
+
+/** Consecutive misses recorded in a reason string. */
+export function unavailableMisses(reason: string | null | undefined): number {
+  const m = MISS_MARKER.exec(reason ?? '');
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+/** The reason with any miss marker removed (what a successful read writes back). */
+export function clearUnavailable(reason: string | null | undefined): string | null {
+  if (reason == null) return null;
+  return reason.replace(MISS_MARKER, '');
+}
+
+export interface UnavailableUpdate { video_id: string; reason: string; next_track_at: Date; misses: number }
+
+/** Schedule for one id the API did not return. Pure. */
+export function unavailableBackoff(row: Pick<DueRow, 'video_id' | 'reason'>, now: Date): UnavailableUpdate {
+  const misses = unavailableMisses(row.reason) + 1;
+  const days = UNAVAILABLE_BACKOFF_DAYS[Math.min(misses, UNAVAILABLE_BACKOFF_DAYS.length) - 1];
+  return {
+    video_id: row.video_id,
+    misses,
+    reason: `unavailable:${misses}; ${clearUnavailable(row.reason) ?? ''}`.trimEnd(),
+    next_track_at: new Date(now.getTime() + days * MS_DAY),
+  };
+}
+
+/** Ids in a call that the response did not include. */
+export function missingIds(requested: string[], items: Array<{ id: string }>): string[] {
+  const got = new Set(items.map((i) => i.id));
+  return requested.filter((id) => !got.has(id));
+}
+
+export type TickHealth = 'ok' | 'idle' | 'no-progress' | 'low-yield';
+
+/**
+ * Judge a tick after the fact. 'no-progress' (quota spent, nothing written AND nothing
+ * rescheduled) is the 2026-12-08 failure and must page. 'low-yield' is expected while the dead
+ * head is being cleared, so it is reported, not paged.
+ */
+export function tickHealth(t: { calls: number; snapshots: number; rescheduled: number; requested: number }): TickHealth {
+  if (t.calls === 0) return 'idle';
+  if (t.snapshots === 0 && t.rescheduled === 0) return 'no-progress';
+  if (t.requested > 0 && t.snapshots / t.requested < 0.05) return 'low-yield';
+  return 'ok';
 }

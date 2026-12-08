@@ -55,7 +55,10 @@ if (candidates.length) {
 
 if (rows.length) {
   const ids = rows.map((r) => r.channel_id).join(',');
-  run(['scripts/score-videos.ts', '--final', '--channels', ids]);
-  run(['scripts/score-videos.ts', '--channels', ids]);
+  // --final is an explicit scoring mode and refuses to run without --limit (it threw
+  // 'explicit scoring modes require --limit' on every tick until 2026-12-08). 5,000 covers five
+  // channels' older catalogue; whatever is left is picked up on the next pass.
+  run(['scripts/score-videos.ts', '--final', '--channels', ids, '--limit', '5000']);
+  run(['scripts/score-videos.ts', '--channels', ids, '--limit', '5000']);
 }
 await pool.end(); console.log('track-drain done');
