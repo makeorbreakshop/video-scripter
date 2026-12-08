@@ -66,10 +66,28 @@ export function stateForLastUpload(
  * WebSub runs alongside as a second detector; a verified lease no longer demotes the poll.
  * `leaseVerified` is accepted and ignored so callers need not change.
  */
-export function intervalSecFor(state: RssState, _leaseVerified = false): number {
+/**
+ * 2026-12-08 (Brandon, decision card "Daily RSS for WebSub channels"): a channel with a verified,
+ * unexpired WebSub lease is polled once a day; push is its real-time upload signal, and a push
+ * (upload or title/description update) wakes the channel so the next tick reads its feed at
+ * once. A channel with no live lease keeps the 15-minute cadence until its lease is restored.
+ * Replaces the 2026-09-06 rule (15 minutes for everyone), which sent ~576K feed requests a day
+ * from one IP and ended in an IP-wide 403 block on 2026-12-08.
+ */
+export function intervalSecFor(state: RssState, leaseVerified = false): number {
   if (state === 'dormant') return RSS_POLICY.dormantIntervalSec;
-  return RSS_POLICY.activeIntervalSec;
+  return leaseVerified ? RSS_POLICY.leasedIntervalSec : RSS_POLICY.activeIntervalSec;
 }
+
+/**
+ * Leased channels are spread across the day: each one's daily interval is stretched or shrunk
+ * by a fixed per-channel share of +/- LEASED_SPREAD (from hashtext(channel_id)), so a cohort
+ * polled together drifts apart instead of coming due in one burst every 24 hours.
+ */
+export const LEASED_SPREAD = 0.15;
+/** SQL for the leased interval in seconds, with the per-channel spread. */
+export const LEASED_INTERVAL_SQL =
+  `(${RSS_POLICY.leasedIntervalSec} * (${1 - LEASED_SPREAD} + ${2 * LEASED_SPREAD} * ((abs(hashtext(c.channel_id)) % 1000) / 1000.0)))`;
 
 /**
  * Feed view counts ARE stored as data (rss_samples): they are the free 15-minute readings on
@@ -128,6 +146,19 @@ export function backoffAfter(
  * Dormant channels retain their longer interval; including them in the capacity calculation
  * leaves headroom for due dormant feeds and newly subscribed channels.
  */
+/**
+ * Per-tick cap once the population splits by lease: unleased channels share the 15-minute
+ * cadence across three ticks as before, leased ones need leased / (ticks per day) per tick;
+ * twice that leaves room for catch-up after a block without a burst. Woken channels sort
+ * first (rss_last_polled is null), so a push is never queued behind the daily sweep.
+ */
+export function perRunCapSplit(unleased: number, leased: number): number {
+  const ticksPerDay = Math.max(1, Math.floor(RSS_POLICY.leasedIntervalSec / RSS_POLICY.runIntervalSec));
+  const leasedShare = Math.ceil((2 * Math.max(0, leased)) / ticksPerDay);
+  const unleasedShare = unleased > 0 ? perRunCap(unleased) : 0;
+  return Math.min(RSS_POLICY.maxPerRun, Math.max(1, unleasedShare + leasedShare));
+}
+
 export function perRunCap(totalChannels: number): number {
   const ticks = Math.max(1, Math.floor(RSS_POLICY.activeIntervalSec / RSS_POLICY.runIntervalSec));
   return Math.min(RSS_POLICY.maxPerRun, Math.max(1, Math.ceil(totalChannels / ticks)));
@@ -363,11 +394,19 @@ export const DUE_CHANNELS_SQL = `select c.channel_id, c.rss_state, c.rss_etag, c
       and (c.rss_last_polled is null
            or c.rss_last_polled < now() - (coalesce(c.rss_interval_sec,
                 case when c.rss_state = 'dormant' then ${RSS_POLICY.dormantIntervalSec}
+                     when l.channel_id is not null then ${LEASED_INTERVAL_SQL}
                      else ${RSS_POLICY.activeIntervalSec} end) * interval '1 second')
-             + case when c.rss_state <> 'dormant' and c.rss_interval_sec is null
+             + case when c.rss_state <> 'dormant' and c.rss_interval_sec is null and l.channel_id is null
                     then interval '${RSS_POLICY.activeDueSlackSec} seconds' else interval '0 seconds' end)
     order by c.rss_last_polled nulls first
     limit $2`;
+
+/** Population split for the per-tick cap. $1 = subset only. */
+export const LEASE_COUNTS_SQL = `select count(*)::int as total, count(l.channel_id)::int as leased
+     from channel_rss_state c
+     left join websub_leases l
+       on l.channel_id = c.channel_id and l.last_verified_at is not null and l.lease_expires_at > now()
+    where (not $1::boolean or exists (select 1 from watch_subset w where w.channel_id = c.channel_id))`;
 
 /** --dry counts, one grouped pass. $1 = subset only. */
 export const STATE_COUNTS_SQL = `select c.rss_state,
@@ -378,7 +417,7 @@ export const STATE_COUNTS_SQL = `select c.rss_state,
             and (c.rss_last_polled is null
                  or c.rss_last_polled < now() - (coalesce(c.rss_interval_sec,
                       case when c.rss_state = 'dormant' then ${RSS_POLICY.dormantIntervalSec}
-                           when l.channel_id is not null then ${RSS_POLICY.leasedIntervalSec}
+                           when l.channel_id is not null then ${LEASED_INTERVAL_SQL}
                            else ${RSS_POLICY.activeIntervalSec} end) * interval '1 second')
                    + case when c.rss_state <> 'dormant' and c.rss_interval_sec is null and l.channel_id is null
                           then interval '${RSS_POLICY.activeDueSlackSec} seconds' else interval '0 seconds' end))::int as due
