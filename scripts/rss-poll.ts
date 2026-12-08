@@ -69,6 +69,7 @@ import {
   trip, afterProbe, afterPoll, type BreakerState,
 } from '../lib/rss/circuit-breaker';
 import { raiseOpsAlert, clearOpsAlert } from '../lib/ops/ops-alert';
+import { createPacer } from '../lib/rss/pacing';
 
 const args = process.argv.slice(2);
 const dry = args.includes('--dry');
@@ -381,7 +382,7 @@ await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, as
     if (job.signal.aborted || tripped) return;
     const c = queue.shift();
     if (!c) return;
-    await new Promise((r) => setTimeout(r, Math.floor(Math.random() * RSS_JITTER_MS)));
+    await pace.wait();
     const before = errors;
     await fetchOne(c);
     answered++;
