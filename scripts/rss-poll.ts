@@ -314,8 +314,11 @@ const fetched: Fetched[] = [];
 const receipts: unknown[] = [];
 const archiveName = `${now.getTime()}.jsonl.gz`;
 
-/** Upper bound of the random delay before each feed request. */
-const RSS_JITTER_MS = 150;
+// Pacing (2026-12-08): requests are released on an even schedule across the fetch window
+// instead of as fast as the workers can go (~2,000 in ~45 s was a ~45/s burst). The window is
+// 45 % of --max-seconds, leaving the rest for snapshot, diff and flush. lib/rss/pacing.ts.
+const maxSecondsIdx = args.indexOf('--max-seconds');
+const runBudgetSec = maxSecondsIdx >= 0 ? Number(args[maxSecondsIdx + 1]) || null : null;
 // Worker pool, not lock-step groups: a slow feed no longer holds up its whole group, so the
 // lower concurrency (2026-12-08: 20 -> 10) keeps the same tick time. Each request starts after
 // a small random delay so the poller never sends a synchronized burst.
@@ -323,6 +326,8 @@ let tripped = false, blocked = 0, answered = 0, okCount = 0;
 let retryAfter: number | null = null;
 const blockedChannels: string[] = [];
 const queue = [...(due as DueChannel[])];
+const pace = createPacer({ count: queue.length, windowMs: runBudgetSec != null ? runBudgetSec * 0.45 * 1000 : null, probing });
+log(`pacing: ${queue.length} requests, one every ${pace.intervalMs} ms (~${(1000 / pace.intervalMs).toFixed(1)}/s), at most ${concurrency} in flight`);
 const fetchOne = async (c: DueChannel) => {
     let status = 0;
     let recorded = false;
