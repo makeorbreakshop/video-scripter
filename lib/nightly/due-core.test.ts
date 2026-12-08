@@ -1,3 +1,4 @@
+import { unavailableBackoff, unavailableMisses, clearUnavailable, missingIds, tickHealth, UNAVAILABLE_BACKOFF_DAYS } from './due-core';
 import {
   DUE_TIER_BOUNDARIES, tierForAge, dueTierIntervalDays, nextTrackAt, ageDaysAt,
   tickBudget, ticksLeftInDay, idCapForBudget, DUE_SELECT_SQL,
@@ -139,3 +140,42 @@ describe('handoff from the launch tracker', () => {
   });
 });
 
+
+describe('ids the API does not return (2026-12-08 dead-head drain)', () => {
+  const now = new Date('2026-12-08T20:00:00Z');
+  const days = (d: Date) => Math.round((d.getTime() - now.getTime()) / 86_400_000);
+
+  it('finds the requested ids missing from a response', () => {
+    expect(missingIds(['a', 'b', 'c'], [{ id: 'b' }])).toEqual(['a', 'c']);
+    expect(missingIds(['a'], [])).toEqual(['a']);
+  });
+
+  it('backs off 7, 30, 90, then 365 days and keeps the original reason', () => {
+    let reason: string | null = 'High velocity;';
+    const seen: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const u = unavailableBackoff({ video_id: 'x', reason }, now);
+      seen.push(days(u.next_track_at));
+      expect(u.misses).toBe(i + 1);
+      reason = u.reason;
+    }
+    expect(seen).toEqual([7, 30, 90, 365, 365, 365]);
+    expect(reason).toBe('unavailable:6; High velocity;');
+    expect(unavailableMisses(reason)).toBe(6);
+    expect(clearUnavailable(reason)).toBe('High velocity;');
+    expect(UNAVAILABLE_BACKOFF_DAYS[0]).toBe(7);
+  });
+
+  it('handles a null reason', () => {
+    const u = unavailableBackoff({ video_id: 'x', reason: null }, now);
+    expect(u.reason).toBe('unavailable:1;');
+    expect(clearUnavailable(u.reason)).toBe('');
+  });
+
+  it('pages only when quota bought neither a reading nor a reschedule', () => {
+    expect(tickHealth({ calls: 0, snapshots: 0, rescheduled: 0, requested: 0 })).toBe('idle');
+    expect(tickHealth({ calls: 52, snapshots: 0, rescheduled: 0, requested: 2600 })).toBe('no-progress');
+    expect(tickHealth({ calls: 52, snapshots: 0, rescheduled: 2600, requested: 2600 })).toBe('low-yield');
+    expect(tickHealth({ calls: 52, snapshots: 2400, rescheduled: 200, requested: 2600 })).toBe('ok');
+  });
+});

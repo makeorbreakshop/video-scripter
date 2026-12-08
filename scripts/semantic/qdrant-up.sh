@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Always the channelsmith VM, never whatever the global docker context points at (cfb-bulk).
+export DOCKER_CONTEXT="${DOCKER_CONTEXT:-colima-channelsmith}"
 
 container_name="channelsmith-qdrant"
 image="qdrant/qdrant:v1.19.0"

@@ -38,9 +38,15 @@ export class ObservationCandidates {
  hits=0;misses=0;rawFallbackRows=0;
  constructor(file:string){
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});this.db=new DatabaseSync(file);
-  this.db.exec(`pragma busy_timeout=500;pragma journal_mode=WAL;
+  // Three processes share this file: launch-track and rss-poll write (net lane, concurrent),
+  // the materializer reads. busy_timeout was 500 ms while every put also ran a full prune
+  // (count(*) over up to 1M rows) inside its write lock, so concurrent writers failed with
+  // 'database is locked' ~1,100 times a day (2026-12-08). Now: writers wait up to 15 s, a put is
+  // only its inserts, and the prune runs separately at most every PRUNE_EVERY_MS.
+  this.db.exec(`pragma busy_timeout=15000;pragma journal_mode=WAL;pragma synchronous=NORMAL;
    create table if not exists candidates(version text primary key,body text not null,created_at integer not null) without rowid;
-   create index if not exists candidates_age on candidates(created_at)`);
+   create index if not exists candidates_age on candidates(created_at);
+   create table if not exists meta(key text primary key,value integer not null) without rowid`);
  }
  get(version:string,countStats=true):string|null{
   const r=this.db.prepare('select body from candidates where version=?').get(version);
@@ -66,15 +72,33 @@ export class ObservationCandidates {
   });
   this.putBodies(bodies);
  }
+ static readonly PRUNE_EVERY_MS=10*60_000;
+ static readonly MAX_ROWS=1_000_000;
  private putBodies(bodies:string[]):void{
   this.db.exec('begin immediate');
   try{
-   this.db.prepare('delete from candidates where version in(select version from candidates where created_at<? order by created_at limit 10000)').run(Date.now()-2*86400000);
-   const count=Number(this.db.prepare('select count(*) n from candidates').get()!.n);
-   if(count+bodies.length>1_000_000)this.db.prepare('delete from candidates where version in(select version from candidates order by created_at limit ?)').run(count+bodies.length-1_000_000);
    const put=this.db.prepare('insert into candidates values(?,?,?) on conflict(version) do update set body=excluded.body,created_at=excluded.created_at');
-   for(const body of bodies){if(body.length<=4096)put.run(hash(body),body,Date.now());}
+   const at=Date.now();
+   for(const body of bodies){if(body.length<=4096)put.run(hash(body),body,at);}
    this.db.exec('commit');
+  }catch(e){this.db.exec('rollback');throw e;}
+  this.pruneIfDue();
+ }
+ /** Age and size cap, in its own short transaction, at most once per PRUNE_EVERY_MS across processes. */
+ pruneIfDue(now=Date.now()):boolean{
+  const last=Number(this.db.prepare("select value from meta where key='pruned_at'").get()?.value??0);
+  if(now-last<ObservationCandidates.PRUNE_EVERY_MS)return false;
+  this.db.exec('begin immediate');
+  try{
+   // Re-check inside the lock: another process may have just pruned.
+   const again=Number(this.db.prepare("select value from meta where key='pruned_at'").get()?.value??0);
+   if(now-again<ObservationCandidates.PRUNE_EVERY_MS){this.db.exec('commit');return false;}
+   this.db.prepare('delete from candidates where created_at<?').run(now-2*86400000);
+   const count=Number(this.db.prepare('select count(*) n from candidates').get()!.n);
+   if(count>ObservationCandidates.MAX_ROWS)this.db.prepare('delete from candidates where version in(select version from candidates order by created_at limit ?)').run(count-ObservationCandidates.MAX_ROWS);
+   this.db.prepare("insert into meta values('pruned_at',?) on conflict(key) do update set value=excluded.value").run(now);
+   this.db.exec('commit');
+   return true;
   }catch(e){this.db.exec('rollback');throw e;}
  }
  close():void{this.db.close();}

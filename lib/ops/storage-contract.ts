@@ -144,7 +144,7 @@ export interface StatementCounters {
 /** Top query families by temp, WAL and rows, cumulative. One statement, ≤ 120 rows. */
 export const STATEMENT_COUNTERS_SQL = `
   with s as (
-    select queryid::text as queryid, left(regexp_replace(query, '\s+', ' ', 'g'), 90) as label,
+    select queryid::text as queryid, left(regexp_replace(query, '\\s+', ' ', 'g'), 90) as label,
            calls::float8 as calls, rows::float8 as rows,
            (temp_blks_written * 8192)::float8 as temp_bytes, wal_bytes::float8 as wal_bytes
       from pg_stat_statements
